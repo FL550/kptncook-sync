@@ -1,0 +1,58 @@
+# Sample Compose file for a host that runs a prebuilt image (see deploy.sh).
+# It has no build section: load the image first, e.g.
+#   docker load -i /media/data/docker/kptncook-sync.tar
+#
+# Copy this file to the host as docker-compose.yml, put a filled-in .env next
+# to it (start from .env.example), then:
+#   chmod 600 .env
+#   docker compose up -d
+#   docker compose logs -f sync
+
+services:
+  sync:
+    image: kptncook-sync:latest   # or pin a version tag, e.g. kptncook-sync:0.0.40
+    container_name: kptncook-sync
+    restart: unless-stopped
+
+    # Secrets and per-account settings: KPTNCOOK_API_KEY, KPTNCOOK_ACCESS_TOKEN,
+    # KPTNCOOK_ACCOUNT_ID, KPTNCOOK_FAVORITES_COMPLETE, TANDOOR_URL,
+    # TANDOOR_TOKEN, TANDOOR_SPACE_ID. Keep them out of this file.
+    env_file:
+      - .env
+
+    # Values here override .env. Edit them here, not in .env.
+    environment:
+      KPTNCOOK_LANG: de
+      KPTNCOOK_STORE: de
+      SYNC_INTERVAL_SECONDS: "86400"   # 24 hours between runs
+      HTTP_TIMEOUT_SECONDS: "30"
+      TZ: Europe/Berlin                # only affects log timestamps
+      # Fixed by the image; do not change.
+      KPTNCOOK_HOME: /opt/kptncook-home
+      STATE_PATH: /data/history.sqlite3
+
+    # Import history. Back it up together with Tandoor: losing it re-imports
+    # every favorite. To use a host folder instead of a named volume, replace
+    # with e.g. /media/data/docker/kptncook-sync/data:/data and make that
+    # folder owned by UID/GID 10001.
+    volumes:
+      - sync-state:/data
+
+    # Hardening. The service needs no root, capabilities or writable image.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 150s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  sync-state:

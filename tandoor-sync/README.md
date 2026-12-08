@@ -90,7 +90,7 @@ sh deploy.sh --load   # also run `docker load` on the remote host over ssh
 
 It resolves the `kptncook` version and base image the same way as `build.sh`, and tags the image both `kptncook-sync:latest` and `kptncook-sync:<kptncook version>`, so the previous version stays available for rollback. Override the target with `DEPLOY_HOST`, `DEPLOY_DIR`, `PLATFORM` and `IMAGE`; `sh deploy.sh --help` shows the defaults.
 
-The remote host needs `compose.yaml` and a filled-in `.env` next to each other. Because `compose.yaml` names the image `kptncook-sync:latest`, `docker compose up -d` there uses the loaded image instead of building one.
+On the remote host, copy [`docker-compose.sample.yml`](docker-compose.sample.yml) to `docker-compose.yml` and put a filled-in `.env` next to it. The sample has no build section and runs the loaded `kptncook-sync:latest` image with the same hardening as `compose.yaml`, plus log rotation.
 
 ### Verify the KptnCook inventory before the first sync
 
