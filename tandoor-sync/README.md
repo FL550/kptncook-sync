@@ -79,6 +79,19 @@ an upgrade.
    before `docker compose up -d` on a fresh install or upgrade; Compose's
    implicit build does not resolve the required KptnCook version argument.
 
+### Build for and deploy to another host to another host
+
+`deploy.sh` builds the image for another platform (default `linux/amd64`), saves it as `kptncook-sync.tar` and copies it to a remote Docker host with `scp`:
+
+```sh
+sh deploy.sh          # build, save, copy
+sh deploy.sh --load   # also run `docker load` on the remote host over ssh
+```
+
+It resolves the `kptncook` version and base image the same way as `build.sh`, and tags the image both `kptncook-sync:latest` and `kptncook-sync:<kptncook version>`, so the previous version stays available for rollback. Override the target with `DEPLOY_HOST`, `DEPLOY_DIR`, `PLATFORM` and `IMAGE`; `sh deploy.sh --help` shows the defaults.
+
+The remote host needs `compose.yaml` and a filled-in `.env` next to each other. Because `compose.yaml` names the image `kptncook-sync:latest`, `docker compose up -d` there uses the loaded image instead of building one.
+
 ### Verify the KptnCook inventory before the first sync
 
 After building the image and filling in `.env`, run this read-only probe. It

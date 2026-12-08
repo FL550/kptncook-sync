@@ -8,3 +8,4 @@ __pycache__/
 .pytest_cache/
 # Test dependencies, including kptncook, intentionally float to the latest release.
 uv.lock
+*.tar

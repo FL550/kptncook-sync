@@ -4,7 +4,7 @@
 
 **Import your KptnCook favorites into a Tandoor cookbook, automatically and only once.**
 
-[Overview](#overview) • [Prerequisites](#prerequisites) • [Setup](#setup) • [Running tests](#running-tests) • [Operations](#operations)
+[Overview](#overview) • [Prerequisites](#prerequisites) • [Setup](#setup) • [Deploy](#deploy-to-another-host) • [Running tests](#running-tests) • [Operations](#operations)
 
 </div>
 
@@ -106,6 +106,19 @@ docker compose logs -f sync
 ```
 
 The container syncs right away and then again after every `SYNC_INTERVAL_SECONDS`. Runs never overlap. Network and API errors are logged and retried on the next run. Errors that need you to act, such as bad configuration or a history problem, stop the container, and Docker keeps restarting it with the error in the logs until you fix it.
+
+### Deploy to another host
+
+`deploy.sh` builds the image for another platform (default `linux/amd64`), saves it as `kptncook-sync.tar` and copies it to a remote Docker host with `scp`:
+
+```sh
+sh deploy.sh          # build, save, copy
+sh deploy.sh --load   # also run `docker load` on the remote host over ssh
+```
+
+It resolves the `kptncook` version and base image the same way as `build.sh`, and tags the image both `kptncook-sync:latest` and `kptncook-sync:<kptncook version>`, so the previous version stays available for rollback. Override the target with `DEPLOY_HOST`, `DEPLOY_DIR`, `PLATFORM` and `IMAGE`; `sh deploy.sh --help` shows the defaults.
+
+The remote host needs `compose.yaml` and a filled-in `.env` next to each other. Because `compose.yaml` names the image `kptncook-sync:latest`, `docker compose up -d` there uses the loaded image instead of building one.
 
 ## Running tests
 

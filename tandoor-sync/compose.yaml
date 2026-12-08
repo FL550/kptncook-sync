@@ -1,5 +1,8 @@
 services:
   sync:
+    # deploy.sh builds and ships this tag; on a host that already has it,
+    # `docker compose up -d` uses it instead of building.
+    image: kptncook-sync:latest
     build:
       context: .
       dockerfile: Dockerfile
