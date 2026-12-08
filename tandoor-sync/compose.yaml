@@ -5,11 +5,13 @@ services:
       dockerfile: Dockerfile
       args:
         KPTNCOOK_VERSION: ${KPTNCOOK_VERSION:-}
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
     restart: unless-stopped
     env_file:
       - .env
     environment:
-      KPTNCOOK_HOME: /data
+      # Set here so a KPTNCOOK_HOME line in .env cannot point it at the state volume.
+      KPTNCOOK_HOME: /opt/kptncook-home
       STATE_PATH: /data/history.sqlite3
     volumes:
       - sync-state:/data

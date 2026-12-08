@@ -1,13 +1,26 @@
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
+import itertools
+import logging
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from kptncook_tandoor_sync import cli
 from kptncook_tandoor_sync.config import ConfigurationError, Settings
-from kptncook_tandoor_sync.source import KptnCookSource, SourceError, _favorites_method
+from kptncook_tandoor_sync.locking import StateLockedError, locked_state
+from kptncook_tandoor_sync.source import (
+    FatalSourceError,
+    FetchResult,
+    KptnCookSource,
+    SourceError,
+)
 from kptncook_tandoor_sync.state import StateError, StateStore
 from kptncook_tandoor_sync.sync import sync_once
 from kptncook_tandoor_sync.tandoor import TandoorClient, TandoorError
@@ -20,8 +33,6 @@ def settings(path: Path) -> Settings:
         kptncook_account_id="test-account",
         kptncook_api_url="https://source.example",
         kptncook_favorites_complete=True,
-        kptncook_lang="en",
-        kptncook_store="us",
         tandoor_url="https://tandoor.example",
         tandoor_token="destination-token",
         tandoor_space_id=7,
@@ -48,7 +59,7 @@ class FakeSourceClient:
         self.summaries = summaries
         self.recipes = recipes
 
-    def get_favorites(self):
+    def list_favorites(self):
         return self.summaries
 
     def resolve_recipe_summaries(self, _summaries):
@@ -56,11 +67,12 @@ class FakeSourceClient:
 
 
 class FakeSource:
-    def __init__(self, favorites):
+    def __init__(self, favorites, unresolved=()):
         self.favorites = favorites
+        self.unresolved = list(unresolved)
 
     def fetch_all(self):
-        return self.favorites
+        return FetchResult(list(self.favorites), list(self.unresolved))
 
 
 class FakeExporter:
@@ -106,7 +118,6 @@ class SourceTests(unittest.TestCase):
     def source(self, summaries, recipes):
         source = object.__new__(KptnCookSource)
         source.client = FakeSourceClient(summaries, recipes)
-        source._favorite_method = _favorites_method(type(source.client))
         source.recipe_model = FakeRecipeModel
         source.complete_inventory = True
         return source
@@ -118,7 +129,11 @@ class SourceTests(unittest.TestCase):
             [full],
         )
         result = source.fetch_all()
-        self.assertEqual([(item.oid, item.recipe.uid) for item in result], [("oid-1", "uid-1")])
+        self.assertEqual(
+            [(item.oid, item.recipe.uid) for item in result.favorites],
+            [("oid-1", "uid-1")],
+        )
+        self.assertEqual(result.unresolved, [])
 
     def test_published_client_favorites_interface_is_supported(self):
         try:
@@ -126,18 +141,29 @@ class SourceTests(unittest.TestCase):
         except ImportError:
             self.skipTest("kptncook dependencies are not installed")
 
-        self.assertEqual(_favorites_method(KptnCookClient), "list_favorites")
+        self.assertTrue(callable(getattr(KptnCookClient, "list_favorites", None)))
 
-    def test_legacy_favorites_interface_is_supported(self):
-        class LegacyClient:
-            def get_favorites(self):
-                return []
+    def test_unresolved_favorite_is_reported_and_others_are_kept(self):
+        source = self.source(
+            [{"uid": "missing"}, {"uid": "uid-1"}],
+            [{"id": {"oid": "oid-1"}, "uid": "uid-1"}],
+        )
+        result = source.fetch_all()
+        self.assertEqual([item.oid for item in result.favorites], ["oid-1"])
+        self.assertEqual(result.unresolved, [1])
 
-        self.assertEqual(_favorites_method(LegacyClient), "get_favorites")
+    def test_invalid_recipe_is_reported_as_unresolved(self):
+        source = self.source(
+            [{"uid": "uid-1"}, {"uid": "uid-2"}],
+            [{"id": {"oid": "oid-1"}, "uid": "uid-1"}, {"uid": "uid-2"}],
+        )
+        result = source.fetch_all()
+        self.assertEqual([item.oid for item in result.favorites], ["oid-1"])
+        self.assertEqual(result.unresolved, [2])
 
-    def test_unresolved_favorite_fails_closed(self):
+    def test_nothing_resolved_from_nonempty_favorites_fails_closed(self):
         source = self.source([{"uid": "missing"}], [])
-        with self.assertRaisesRegex(SourceError, "unresolved or partial"):
+        with self.assertRaisesRegex(SourceError, "none of the"):
             source.fetch_all()
 
     def test_source_authentication_failure_is_distinguished(self):
@@ -146,7 +172,7 @@ class SourceTests(unittest.TestCase):
         class RequestFailure(Exception):
             response = SimpleNamespace(status_code=401)
 
-        source.client.get_favorites = Mock(side_effect=RequestFailure())
+        source.client.list_favorites = Mock(side_effect=RequestFailure())
         with self.assertRaisesRegex(SourceError, "authentication or permission"):
             source.fetch_all()
 
@@ -158,7 +184,7 @@ class SourceTests(unittest.TestCase):
                 {"id": {"oid": "oid-2"}, "uid": "uid-2"},
             ],
         )
-        with self.assertRaisesRegex(SourceError, "unresolved or partial"):
+        with self.assertRaisesRegex(SourceError, "conflicting"):
             source.fetch_all()
 
     def test_uid_shared_by_different_recipes_fails_closed(self):
@@ -169,11 +195,11 @@ class SourceTests(unittest.TestCase):
                 {"id": {"oid": "oid-2"}, "uid": "shared-uid"},
             ],
         )
-        with self.assertRaisesRegex(SourceError, "unresolved or partial"):
+        with self.assertRaisesRegex(SourceError, "conflicting"):
             source.fetch_all()
 
     def test_empty_favorites_is_successful_noop(self):
-        self.assertEqual(self.source([], []).fetch_all(), [])
+        self.assertEqual(self.source([], []).fetch_all(), FetchResult([], []))
 
     def test_non_list_inventory_is_not_treated_as_empty(self):
         source = self.source({"results": []}, [])
@@ -183,7 +209,7 @@ class SourceTests(unittest.TestCase):
     def test_inventory_must_be_confirmed_complete_before_source_request(self):
         source = self.source([], [])
         source.complete_inventory = False
-        with self.assertRaisesRegex(SourceError, "completeness has not been confirmed"):
+        with self.assertRaisesRegex(FatalSourceError, "completeness has not been confirmed"):
             source.fetch_all()
 
 
@@ -262,6 +288,19 @@ class TandoorPayloadTests(unittest.TestCase):
             TandoorClient.ensure_no_secrets({"source_url": "https://example.test/?token=secret"}, ("secret",))
         with self.assertRaises(TandoorError):
             TandoorClient.ensure_no_secrets({"description": "source-token"}, ("source-token",))
+        with self.assertRaises(TandoorError):
+            TandoorClient.ensure_no_secrets(
+                {"description": "see https://user:pw@example.test/x"}, ("secret",)
+            )
+
+    def test_harmless_query_string_urls_are_allowed(self):
+        TandoorClient.ensure_no_secrets(
+            {
+                "source_url": "https://share.kptncook.com/r?lang=de",
+                "description": "Video: https://example.test/watch?v=abc.",
+            },
+            ("source-key", "source-token"),
+        )
 
     def test_create_recipe_uses_api_route_and_requires_validated_id(self):
         response = SimpleNamespace(status_code=201, json=lambda: {"id": 42})
@@ -308,6 +347,58 @@ class StateTests(unittest.TestCase):
             store.reconcile_clear("oid-1")
             self.assertIsNone(store.get_status("oid-1"))
 
+    def test_uncertain_records_keep_title_and_source_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = StateStore(Path(directory) / "history.sqlite3", "account", "destination")
+            store.initialize()
+            store.begin_create("oid-1", title="Soup", source_url="https://share.example/1")
+            store.mark_uncertain("oid-1")
+            [record] = store.list_uncertain()
+            self.assertEqual(record.title, "Soup")
+            self.assertEqual(record.source_url, "https://share.example/1")
+
+    def test_version_1_history_is_migrated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.sqlite3"
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.executescript(
+                    """
+                    CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE imports (
+                        source_oid TEXT PRIMARY KEY,
+                        status TEXT NOT NULL CHECK(status IN ('in_flight', 'uncertain', 'imported')),
+                        tandoor_id INTEGER,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        CHECK((status = 'imported' AND tandoor_id IS NOT NULL)
+                           OR (status != 'imported' AND tandoor_id IS NULL))
+                    );
+                    INSERT INTO metadata VALUES ('schema_version', '1'),
+                        ('source_account', 'account'), ('destination', 'destination');
+                    INSERT INTO imports(source_oid, status, tandoor_id) VALUES ('oid-1', 'imported', 5);
+                    INSERT INTO imports(source_oid, status) VALUES ('oid-2', 'uncertain');
+                    """
+                )
+                db.commit()
+            store = StateStore(path, "account", "destination")
+            store.initialize()
+            self.assertEqual(store.get_status("oid-1"), "imported")
+            [record] = store.list_uncertain()
+            self.assertEqual((record.source_oid, record.title), ("oid-2", None))
+            store.begin_create("oid-3", title="Stew")
+            store.initialize()
+
+    def test_unknown_schema_version_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.sqlite3"
+            store = StateStore(path, "account", "destination")
+            store.initialize()
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute("UPDATE metadata SET value='99' WHERE key='schema_version'")
+                db.commit()
+            with self.assertRaisesRegex(StateError, "schema version"):
+                store.initialize()
+
     def test_reconciled_import_becomes_tombstone(self):
         with tempfile.TemporaryDirectory() as directory:
             store = StateStore(Path(directory) / "history.sqlite3", "account", "destination")
@@ -341,6 +432,40 @@ class SyncTests(unittest.TestCase):
             second = sync_once(config, source, destination, FakeExporter())
             self.assertEqual(first.uncertain, 1)
             self.assertEqual(second.uncertain, 1)
+            self.assertEqual(second.already_handled, 0)
+            self.assertEqual(len(destination.created), 1)
+
+    def test_uncertain_marker_records_title_and_source_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = settings(Path(directory) / "history.sqlite3")
+            source = FakeSource([SimpleNamespace(oid="oid-1", recipe=SimpleNamespace())])
+            sync_once(config, source, FakeDestination(fail=True), FakeExporter())
+            store = StateStore(config.state_path, "test-account", config.destination_identity)
+            [record] = store.list_uncertain()
+            self.assertEqual(record.title, "Soup")
+            self.assertEqual(record.source_url, "https://share.kptncook.com/uid-1")
+
+    def test_history_failure_after_create_logs_destination_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = settings(Path(directory) / "history.sqlite3")
+            source = FakeSource([SimpleNamespace(oid="oid-1", recipe=SimpleNamespace())])
+            with patch.object(
+                StateStore, "mark_imported", side_effect=StateError("disk full")
+            ), self.assertLogs("kptncook_tandoor_sync.sync", level="INFO") as logs:
+                with self.assertRaisesRegex(StateError, "42"):
+                    sync_once(config, source, FakeDestination(), FakeExporter())
+            self.assertTrue(any("42" in line and "oid-1" in line for line in logs.output))
+
+    def test_unresolved_favorites_are_counted_and_others_imported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = settings(Path(directory) / "history.sqlite3")
+            source = FakeSource(
+                [SimpleNamespace(oid="oid-1", recipe=SimpleNamespace())], unresolved=[2]
+            )
+            destination = FakeDestination()
+            result = sync_once(config, source, destination, FakeExporter())
+            self.assertEqual(result.imported, 1)
+            self.assertEqual(result.unresolved, 1)
             self.assertEqual(len(destination.created), 1)
 
     def test_failed_image_is_not_retried_after_recipe_import(self):
@@ -385,7 +510,94 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(len(destination.created), 1)
 
 
+class SchedulerTests(unittest.TestCase):
+    def run_schedule(self, outcomes):
+        config = settings(Path("/nonexistent/history.sqlite3"))
+        clock = itertools.count(step=config.interval_seconds + 1)
+        with patch.object(cli, "sync_once", side_effect=outcomes) as sync, patch.object(
+            cli.time, "monotonic", side_effect=lambda: next(clock)
+        ), patch.object(cli.time, "sleep"), patch.object(cli.signal, "signal"):
+            try:
+                cli._run_schedule(config)
+            except Exception as exc:
+                return sync.call_count, exc
+        return sync.call_count, None
+
+    def test_permanent_errors_stop_the_scheduler(self):
+        for error in (
+            StateError("bound to a different destination"),
+            FatalSourceError("completeness has not been confirmed"),
+            ConfigurationError("bad"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                calls, raised = self.run_schedule([RuntimeError("transient"), error])
+                self.assertEqual(calls, 2)
+                self.assertIs(raised, error)
+
+    def test_lock_contention_is_logged_briefly_and_retried(self):
+        stop = StateError("stop")
+        with self.assertLogs("kptncook_tandoor_sync.cli", level="WARNING") as logs:
+            calls, raised = self.run_schedule([StateLockedError("busy"), stop])
+        self.assertEqual(calls, 2)
+        self.assertIs(raised, stop)
+        lock_records = [r for r in logs.records if "busy" in r.getMessage()]
+        self.assertEqual(len(lock_records), 1)
+        self.assertIsNone(lock_records[0].exc_info)
+
+    def test_lock_contention_raises_state_locked_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.sqlite3"
+            import fcntl
+
+            lock_path = path.with_suffix(path.suffix + ".lock")
+            with lock_path.open("a+") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+                with self.assertRaises(StateLockedError):
+                    with locked_state(path):
+                        pass
+
+
+class AdminCommandTests(unittest.TestCase):
+    def test_list_uncertain_prints_title_and_source_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = settings(Path(directory) / "history.sqlite3")
+            store = cli._store(config)
+            store.initialize()
+            store.begin_create("oid-1", title="Soup\twith\ntabs", source_url="https://s.example/1")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cli._admin(argparse.Namespace(command="list-uncertain"), config)
+            [line] = output.getvalue().splitlines()
+            fields = line.split("\t")
+            self.assertEqual(fields[0], "oid-1")
+            self.assertEqual(fields[1], "uncertain")
+            self.assertIn("Soup with tabs", fields)
+            self.assertIn("https://s.example/1", fields)
+
+
+class DeploymentTests(unittest.TestCase):
+    root = Path(__file__).resolve().parents[1]
+
+    def test_upstream_home_is_outside_the_state_volume(self):
+        compose = (self.root / "compose.yaml").read_text()
+        dockerfile = (self.root / "Dockerfile").read_text()
+        self.assertNotIn("KPTNCOOK_HOME: /data", compose)
+        self.assertNotIn("KPTNCOOK_HOME=/data", dockerfile)
+        self.assertIn("KPTNCOOK_HOME=/opt/kptncook-home", dockerfile)
+
+    def test_legacy_favorites_interface_is_gone(self):
+        for name in ("Dockerfile", "README.md", "src/kptncook_tandoor_sync/source.py"):
+            self.assertNotIn("get_favorites", (self.root / name).read_text(), name)
+
+
 class ConfigurationTests(unittest.TestCase):
+    def test_upstream_only_settings_are_not_duplicated(self):
+        from dataclasses import fields
+
+        names = {field.name for field in fields(Settings)}
+        self.assertNotIn("kptncook_lang", names)
+        self.assertNotIn("kptncook_store", names)
+
     def test_unsecured_remote_http_url_is_rejected(self):
         with patch.dict("os.environ", {"TANDOOR_URL": "http://example.test"}):
             with self.assertRaises(ConfigurationError):

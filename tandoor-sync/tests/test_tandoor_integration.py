@@ -51,8 +51,6 @@ def test_tandoor_create_nested_ingredients_image_and_delete() -> None:
         kptncook_account_id="integration-test-account",
         kptncook_api_url="https://mobile.kptncook.com",
         kptncook_favorites_complete=False,
-        kptncook_lang="en",
-        kptncook_store="us",
         tandoor_url=url,
         tandoor_token=token,
         tandoor_space_id=space_id,

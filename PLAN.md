@@ -2,7 +2,7 @@
 
 ## Goal and decisions
 
-Create a separate Python service alongside `kptncook/`, deployed with Docker Compose. Use the latest published stable KptnCook release as a dependency, pulled from PyPI during each service-image build; do not modify, fork, or copy its code. It imports current KptnCook favorites into Tandoor once, runs on startup and every 24 hours thereafter, and never modifies or recreates a successfully imported recipe, even if it is later removed from Tandoor. Removing a favorite does not delete anything. Start with empty history: existing Tandoor imports are not adopted and can be duplicated on the first run. There is no manual sync trigger requirement.
+Create a separate Python service next to a local checkout of [kptncook](https://github.com/ephes/kptncook) (paths below starting with `kptncook/` refer to that repository, which is not part of this one), deployed with Docker Compose. Use the latest published stable KptnCook release as a dependency, pulled from PyPI during each service-image build; do not modify, fork, or copy its code. It imports current KptnCook favorites into Tandoor once, runs on startup and every 24 hours thereafter, and never modifies or recreates a successfully imported recipe, even if it is later removed from Tandoor. Removing a favorite does not delete anything. Start with empty history: existing Tandoor imports are not adopted and can be duplicated on the first run. There is no manual sync trigger requirement.
 
 Target the latest Tandoor release; 2.7.2 is the initial compatibility target supplied by the user. Recheck the latest release and API compatibility when implementing and upgrading, rather than assuming a moving version remains compatible.
 
@@ -33,5 +33,5 @@ Target the latest Tandoor release; 2.7.2 is the initial compatibility target sup
 
 ## References
 
-- Local: `kptncook/src/kptncook/api.py`, `models.py`, `tandoor.py`, `image_download.py`, `services/workflows.py`, `tests/tandoor_test.py`, `Dockerfile`, and `README.md`.
+- kptncook ([GitHub](https://github.com/ephes/kptncook)): `src/kptncook/api.py`, `models.py`, `tandoor.py`, `image_download.py`, `services/workflows.py`, `tests/tandoor_test.py`, `Dockerfile`, and `README.md`.
 - Tandoor 2.7.2: https://github.com/TandoorRecipes/recipes/blob/2.7.2/cookbook/serializer.py and https://github.com/TandoorRecipes/recipes/blob/2.7.2/cookbook/views/api.py

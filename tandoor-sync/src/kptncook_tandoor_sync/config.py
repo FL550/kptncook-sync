@@ -36,8 +36,6 @@ class Settings:
     kptncook_account_id: str
     kptncook_api_url: str
     kptncook_favorites_complete: bool
-    kptncook_lang: str
-    kptncook_store: str
     tandoor_url: str
     tandoor_token: str
     tandoor_space_id: int
@@ -71,8 +69,6 @@ class Settings:
             if os.environ.get("KPTNCOOK_API_URL", "").strip()
             else "https://mobile.kptncook.com",
             kptncook_favorites_complete=complete_value == "true",
-            kptncook_lang=os.environ.get("KPTNCOOK_LANG", "de"),
-            kptncook_store=os.environ.get("KPTNCOOK_STORE", "de"),
             tandoor_url=_base_url("TANDOOR_URL"),
             tandoor_token=_required("TANDOOR_TOKEN"),
             tandoor_space_id=space_id,

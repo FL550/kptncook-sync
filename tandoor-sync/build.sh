@@ -24,5 +24,15 @@ print(max(stable))
 '
 )"
 
+base_tag="python:3.12-slim"
+docker pull --quiet "$base_tag" >/dev/null
+base_image="$(docker image inspect --format '{{index .RepoDigests 0}}' "$base_tag")"
+case "$base_image" in
+  *@sha256:*) ;;
+  *) echo "Could not resolve a digest for $base_tag" >&2; exit 1 ;;
+esac
+
+echo "Building with kptncook $version on $base_image"
 export KPTNCOOK_VERSION="$version"
-docker compose build --pull --no-cache sync
+export BASE_IMAGE="$base_image"
+docker compose build --no-cache sync

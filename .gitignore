@@ -2,3 +2,9 @@ kptncook
 .env
 __pycache__/
 *.py[cod]
+.DS_Store
+.venv/
+*.egg-info/
+.pytest_cache/
+# Test dependencies, including kptncook, intentionally float to the latest release.
+uv.lock

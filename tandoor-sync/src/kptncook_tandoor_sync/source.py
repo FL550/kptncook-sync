@@ -14,10 +14,21 @@ class SourceError(RuntimeError):
     pass
 
 
+class FatalSourceError(SourceError):
+    """A source problem that waiting for the next run cannot fix."""
+
+
 @dataclass(frozen=True)
 class FavoriteRecipe:
     oid: str
     recipe: Any
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    favorites: list[FavoriteRecipe]
+    # 1-based positions in the favorites list that could not be resolved.
+    unresolved: list[int]
 
 
 def _field(item: object, key: str) -> Any:
@@ -75,13 +86,6 @@ def _extract_favorite_items(value: object) -> list[object]:
     raise SourceError("KptnCook favorites response was not a complete list")
 
 
-def _favorites_method(client_type: type) -> str | None:
-    for name in ("list_favorites", "get_favorites"):
-        if callable(getattr(client_type, name, None)):
-            return name
-    return None
-
-
 class KptnCookSource:
     def __init__(self, settings: Settings):
         try:
@@ -90,23 +94,22 @@ class KptnCookSource:
             from kptncook.models import Recipe
             from kptncook.tandoor import TandoorExporter
         except ImportError as exc:
-            raise SourceError("The installed kptncook package lacks required modules") from exc
-        favorite_method = _favorites_method(KptnCookClient)
-        if favorite_method is None:
-            raise SourceError(
-                "Installed kptncook release is incompatible; missing favorites-list interface"
-            )
-        if not callable(getattr(KptnCookClient, "resolve_recipe_summaries", None)):
-            raise SourceError(
-                "Installed kptncook release is incompatible; missing client interface: "
-                "resolve_recipe_summaries"
+            raise FatalSourceError("The installed kptncook package lacks required modules") from exc
+        client_methods = ("list_favorites", "resolve_recipe_summaries")
+        missing_client = [
+            name for name in client_methods if not callable(getattr(KptnCookClient, name, None))
+        ]
+        if missing_client:
+            raise FatalSourceError(
+                "Installed kptncook release is incompatible; missing client interface(s): "
+                + ", ".join(missing_client)
             )
         exporter_methods = ("get_recipe_payload", "get_cover_image_bytes")
         missing_exporter = [
             name for name in exporter_methods if not callable(getattr(TandoorExporter, name, None))
         ]
         if missing_exporter:
-            raise SourceError(
+            raise FatalSourceError(
                 "Installed kptncook release is incompatible; missing converter interface(s): "
                 + ", ".join(missing_exporter)
             )
@@ -125,7 +128,6 @@ class KptnCookSource:
             timeout=request_timeout,
             follow_redirects=False,
         )
-        self._favorite_method = favorite_method
         self.client = KptnCookClient(
             base_url=settings.kptncook_api_url,
             api_key=settings.kptncook_api_key,
@@ -133,17 +135,17 @@ class KptnCookSource:
             client=self._client,
         )
 
-    def fetch_all(self) -> list[FavoriteRecipe]:
+    def fetch_all(self) -> FetchResult:
         if not self.complete_inventory:
-            raise SourceError(
+            raise FatalSourceError(
                 "KptnCook inventory completeness has not been confirmed; verify "
                 "pagination and response limits, then set KPTNCOOK_FAVORITES_COMPLETE=true"
             )
         try:
-            raw = getattr(self.client, self._favorite_method)()
+            raw = self.client.list_favorites()
             summaries = _extract_favorite_items(raw)
             if not summaries:
-                return []
+                return FetchResult([], [])
             resolved = self.client.resolve_recipe_summaries(summaries)
         except SourceError:
             raise
@@ -181,24 +183,37 @@ class KptnCookSource:
                 by_alias[uid] = favorite
         found: dict[str, FavoriteRecipe] = {}
         unresolved: list[int] = []
+        conflicting: list[int] = []
         for position, summary in enumerate(summaries, start=1):
             aliases = _summary_aliases(summary)
             matches = {by_alias[a].oid: by_alias[a] for a in aliases if a in by_alias}
-            if (
-                not aliases
-                or len(matches) != 1
-                or any(alias in conflicting_aliases for alias in aliases)
-            ):
+            if len(matches) > 1 or any(alias in conflicting_aliases for alias in aliases):
+                conflicting.append(position)
+                continue
+            if not matches:
                 unresolved.append(position)
                 continue
             match = next(iter(matches.values()))
             found[match.oid] = match
-        if unresolved:
+        # An ambiguous identity could import the wrong recipe, so it stops the run.
+        if conflicting:
             raise SourceError(
-                f"KptnCook returned unresolved or partial favorites at positions "
-                f"{', '.join(map(str, unresolved))}; refusing an incomplete inventory"
+                "KptnCook returned favorites with conflicting recipe identities at positions "
+                f"{', '.join(map(str, conflicting))}; refusing to import"
             )
-        return list(found.values())
+        # A response that resolves nothing at all looks like a failed request,
+        # not like a list of favorites that all happen to be broken.
+        if not found:
+            raise SourceError(
+                f"KptnCook resolved none of the {len(summaries)} favorites; refusing to import"
+            )
+        if unresolved:
+            logger.warning(
+                "KptnCook favorites at positions %s could not be resolved; "
+                "they are skipped this run and retried on the next one",
+                ", ".join(map(str, unresolved)),
+            )
+        return FetchResult(list(found.values()), unresolved)
 
     def close(self) -> None:
         self._client.close()

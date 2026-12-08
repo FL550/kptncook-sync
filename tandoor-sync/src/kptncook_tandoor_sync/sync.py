@@ -7,7 +7,7 @@ from typing import Any
 from .config import Settings
 from .locking import locked_state
 from .source import FavoriteRecipe, KptnCookSource, SourceError
-from .state import StateStore
+from .state import StateError, StateStore
 from .tandoor import TandoorClient, TandoorError
 
 logger = logging.getLogger(__name__)
@@ -16,7 +16,9 @@ logger = logging.getLogger(__name__)
 @dataclass
 class RunSummary:
     favorites: int = 0
+    unresolved: int = 0
     imported: int = 0
+    # Counters below are mutually exclusive: each favorite lands in at most one.
     already_handled: int = 0
     uncertain: int = 0
     image_warnings: int = 0
@@ -29,6 +31,10 @@ def _cover_bytes(exporter: Any, recipe: object) -> bytes | None:
     except Exception as exc:
         logger.warning("Cover download skipped (%s)", type(exc).__name__)
         return None
+
+
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def sync_once(
@@ -46,8 +52,10 @@ def sync_once(
         source = source or KptnCookSource(settings)
         destination = destination or TandoorClient(settings)
         try:
-            favorites = source.fetch_all()
+            fetched = source.fetch_all()
+            favorites = fetched.favorites
             summary.favorites = len(favorites)
+            summary.unresolved = len(fetched.unresolved)
             if exporter is None:
                 try:
                     from kptncook.tandoor import TandoorExporter
@@ -56,11 +64,12 @@ def sync_once(
                     raise SourceError("Installed kptncook release lacks its Tandoor converter") from exc
             for favorite in favorites:
                 status = store.get_status(favorite.oid)
+                if status in {"uncertain", "in_flight"}:
+                    summary.uncertain += 1
+                    logger.error("Source recipe %s is blocked for manual reconciliation", favorite.oid)
+                    continue
                 if status is not None:
                     summary.already_handled += 1
-                    if status in {"uncertain", "in_flight"}:
-                        summary.uncertain += 1
-                        logger.error("Source recipe %s is blocked for manual reconciliation", favorite.oid)
                     continue
                 try:
                     payload = destination.build_payload(exporter, favorite.recipe, settings.tandoor_space_id)
@@ -74,7 +83,11 @@ def sync_once(
                     logger.error("Source recipe %s: conversion failed (%s)", favorite.oid, detail)
                     continue
                 image = _cover_bytes(exporter, favorite.recipe)
-                store.begin_create(favorite.oid)
+                store.begin_create(
+                    favorite.oid,
+                    title=payload.get("name"),
+                    source_url=_optional_str(payload.get("source_url")),
+                )
                 try:
                     destination_id = destination.create_recipe(payload)
                 except Exception as exc:
@@ -86,8 +99,29 @@ def sync_once(
                     detail = str(exc) if isinstance(exc, TandoorError) else type(exc).__name__
                     logger.error("Source recipe %s: %s", favorite.oid, detail)
                     continue
+                # Log the ID first: if persisting it fails, this line is the only
+                # record an operator can use for `mark-imported`.
+                logger.info(
+                    "Source recipe %s created as Tandoor recipe %d", favorite.oid, destination_id
+                )
                 # Persist the tombstone before the nonessential image request.
-                store.mark_imported(favorite.oid, destination_id)
+                try:
+                    store.mark_imported(favorite.oid, destination_id)
+                except StateError as exc:
+                    logger.error(
+                        "Source recipe %s was created as Tandoor recipe %d, but the import "
+                        "could not be saved to history (%s). Stopping; after fixing storage, run "
+                        "`mark-imported %s %d`.",
+                        favorite.oid,
+                        destination_id,
+                        exc,
+                        favorite.oid,
+                        destination_id,
+                    )
+                    raise StateError(
+                        f"Could not record import of source recipe {favorite.oid} "
+                        f"as Tandoor recipe {destination_id}"
+                    ) from exc
                 summary.imported += 1
                 if image is not None:
                     try:
@@ -102,8 +136,10 @@ def sync_once(
             if own_destination:
                 destination.close()
     logger.info(
-        "Sync complete: favorites=%d imported=%d already_handled=%d uncertain=%d image_warnings=%d failed=%d",
+        "Sync complete: favorites=%d unresolved=%d imported=%d already_handled=%d "
+        "uncertain=%d image_warnings=%d failed=%d",
         summary.favorites,
+        summary.unresolved,
         summary.imported,
         summary.already_handled,
         summary.uncertain,

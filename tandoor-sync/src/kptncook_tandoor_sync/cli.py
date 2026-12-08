@@ -8,9 +8,17 @@ import sys
 import time
 
 from .config import ConfigurationError, Settings
-from .locking import locked_state
+from .locking import StateLockedError, locked_state
+from .source import FatalSourceError
 from .state import StateError, StateStore
 from .sync import sync_once
+
+logger = logging.getLogger(__name__)
+
+# Errors that another run after the interval cannot fix. The scheduler exits on
+# them so the failure is visible (and Docker restarts the container) instead of
+# a "running" container that silently does nothing for days.
+PERMANENT_ERRORS = (ConfigurationError, StateError, FatalSourceError)
 
 
 def _store(settings: Settings) -> StateStore:
@@ -27,7 +35,18 @@ def _admin(args: argparse.Namespace, settings: Settings) -> int:
         store.initialize()
         if args.command == "list-uncertain":
             for row in store.list_uncertain():
-                print(f"{row.source_oid}\t{row.status}\t{row.updated_at}")
+                print(
+                    "\t".join(
+                        _cell(value)
+                        for value in (
+                            row.source_oid,
+                            row.status,
+                            row.updated_at,
+                            row.title,
+                            row.source_url,
+                        )
+                    )
+                )
             return 0
         if args.command == "mark-imported":
             _validate_source_oid(args.source_oid)
@@ -42,6 +61,13 @@ def _admin(args: argparse.Namespace, settings: Settings) -> int:
             store.reconcile_clear(args.source_oid)
             return 0
     return 2
+
+
+def _cell(value: object) -> str:
+    """Render one tab-separated field, keeping each record on one line."""
+    if value is None:
+        return "-"
+    return " ".join(str(value).split()) or "-"
 
 
 def _validate_source_oid(value: str) -> None:
@@ -77,7 +103,7 @@ def main() -> None:
         else:
             _run_schedule(settings)
     except (ConfigurationError, StateError, ValueError, RuntimeError) as exc:
-        logging.getLogger(__name__).error("%s", exc)
+        logger.error("%s", exc)
         raise SystemExit(2) from None
 
 
@@ -96,12 +122,16 @@ def _run_schedule(settings: Settings) -> None:
         version = importlib.metadata.version("kptncook")
     except importlib.metadata.PackageNotFoundError:
         version = "missing"
-    logging.getLogger(__name__).info("Starting with published kptncook version %s", version)
+    logger.info("Starting with published kptncook version %s", version)
     while not stopping:
         try:
             sync_once(settings)
+        except PERMANENT_ERRORS:
+            raise
+        except StateLockedError as exc:
+            logger.warning("Synchronization run skipped: %s", exc)
         except Exception:
-            logging.getLogger(__name__).exception("Synchronization run failed")
+            logger.exception("Synchronization run failed")
         deadline = time.monotonic() + settings.interval_seconds
         while not stopping and time.monotonic() < deadline:
             time.sleep(min(1, max(0, deadline - time.monotonic())))

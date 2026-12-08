@@ -76,7 +76,9 @@ class TandoorClient:
                 raise TandoorError("Converted recipe contains a configured credential")
             for match in re.findall(r"https?://[^\s\"'<>]+", value, re.IGNORECASE):
                 parsed = urlsplit(match.rstrip(".,);]"))
-                if parsed.username or parsed.password or parsed.query:
+                # Query strings are allowed: a configured key or token inside one
+                # is already caught by the secret check above.
+                if parsed.username or parsed.password:
                     raise TandoorError("Converted recipe contains a credential-bearing URL")
 
     def create_recipe(self, payload: dict[str, Any]) -> int:

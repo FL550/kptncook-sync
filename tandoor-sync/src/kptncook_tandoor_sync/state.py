@@ -5,7 +5,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class StateError(RuntimeError):
@@ -18,6 +18,8 @@ class ImportRecord:
     status: str
     tandoor_id: int | None
     updated_at: str
+    title: str | None = None
+    source_url: str | None = None
 
 
 class StateStore:
@@ -51,25 +53,33 @@ class StateStore:
                         tandoor_id INTEGER,
                         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        title TEXT,
+                        source_url TEXT,
                         CHECK((status = 'imported' AND tandoor_id IS NOT NULL)
                            OR (status != 'imported' AND tandoor_id IS NULL))
                     );
                     """
                 )
-                expected = {
-                    "schema_version": str(SCHEMA_VERSION),
+                existing = dict(db.execute("SELECT key, value FROM metadata"))
+                bindings = {
                     "source_account": self.source_account,
                     "destination": self.destination,
                 }
-                existing = dict(db.execute("SELECT key, value FROM metadata"))
-                for key, value in expected.items():
+                for key, value in bindings.items():
                     if key in existing and existing[key] != value:
                         raise StateError(
                             f"State is bound to a different {key.replace('_', ' ')}; "
                             "use the matching configuration or a separate state file"
                         )
-                if "schema_version" in existing and existing["schema_version"] != str(SCHEMA_VERSION):
-                    raise StateError("Unsupported state database schema version")
+                version = existing.get("schema_version", str(SCHEMA_VERSION))
+                if version == "1":
+                    self._migrate_from_1(db)
+                elif version != str(SCHEMA_VERSION):
+                    raise StateError(
+                        f"Unsupported state database schema version {version}; "
+                        f"this release supports up to {SCHEMA_VERSION}"
+                    )
+                expected = {"schema_version": str(SCHEMA_VERSION), **bindings}
                 db.executemany(
                     "INSERT OR IGNORE INTO metadata(key, value) VALUES (?, ?)",
                     expected.items(),
@@ -81,6 +91,21 @@ class StateStore:
         except (sqlite3.Error, OSError) as exc:
             raise StateError("Unable to initialize durable sync history") from exc
 
+    @staticmethod
+    def _migrate_from_1(db: sqlite3.Connection) -> None:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            db.execute("ALTER TABLE imports ADD COLUMN title TEXT")
+            db.execute("ALTER TABLE imports ADD COLUMN source_url TEXT")
+            db.execute(
+                "UPDATE metadata SET value=? WHERE key='schema_version'",
+                (str(SCHEMA_VERSION),),
+            )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+
     def get_status(self, source_oid: str) -> str | None:
         with closing(self.connect()) as db:
             row = db.execute(
@@ -88,13 +113,19 @@ class StateStore:
             ).fetchone()
             return None if row is None else str(row["status"])
 
-    def begin_create(self, source_oid: str) -> None:
+    def begin_create(
+        self,
+        source_oid: str,
+        title: str | None = None,
+        source_url: str | None = None,
+    ) -> None:
         try:
             with closing(self.connect()) as db:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute(
-                    "INSERT INTO imports(source_oid, status) VALUES (?, 'in_flight')",
-                    (source_oid,),
+                    "INSERT INTO imports(source_oid, status, title, source_url) "
+                    "VALUES (?, 'in_flight', ?, ?)",
+                    (source_oid, title, source_url),
                 )
                 db.commit()
         except sqlite3.Error as exc:
@@ -126,10 +157,20 @@ class StateStore:
     def list_uncertain(self) -> list[ImportRecord]:
         with closing(self.connect()) as db:
             rows = db.execute(
-                "SELECT source_oid, status, tandoor_id, updated_at FROM imports "
-                "WHERE status IN ('uncertain', 'in_flight') ORDER BY source_oid"
+                "SELECT source_oid, status, tandoor_id, updated_at, title, source_url "
+                "FROM imports WHERE status IN ('uncertain', 'in_flight') ORDER BY source_oid"
             ).fetchall()
-        return [ImportRecord(row["source_oid"], row["status"], row["tandoor_id"], row["updated_at"]) for row in rows]
+        return [
+            ImportRecord(
+                row["source_oid"],
+                row["status"],
+                row["tandoor_id"],
+                row["updated_at"],
+                row["title"],
+                row["source_url"],
+            )
+            for row in rows
+        ]
 
     def reconcile_imported(self, source_oid: str, tandoor_id: int) -> None:
         self.mark_imported(source_oid, tandoor_id)

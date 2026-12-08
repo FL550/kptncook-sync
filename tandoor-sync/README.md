@@ -32,7 +32,7 @@ an upgrade.
    `kptncook kptncook-access-token` fetches the account token without printing
    it. That CLI stores the token in `~/.kptncook/.env`; copy the required
    values into this service's `.env`. See the
-   [companion CLI environment guide](../kptncook/README.md#environment). Set
+   [kptncook project](https://github.com/ephes/kptncook) for details. Set
    `KPTNCOOK_ACCOUNT_ID` to a stable, non-secret label for the same account.
 3. Create a Tandoor API Bearer token for the destination instance. Grant only
    the permissions needed to create recipes and upload recipe images in the
@@ -42,14 +42,15 @@ an upgrade.
    not a user ID. The opt-in integration test also requires read and delete
    permissions.
 4. Leave `KPTNCOOK_FAVORITES_COMPLETE=false` until you have completed the
-   inventory check below. It defaults to false and prevents any source request
-   or destination write until completeness has been confirmed; unresolved
-   favorites also stop the run before writes.
+   inventory check below. It defaults to false; while it is false the service
+   logs an error and exits without contacting either API.
 5. `KPTNCOOK_API_URL` defaults to `https://mobile.kptncook.com`.
    `KPTNCOOK_LANG` and `KPTNCOOK_STORE` select the source language and regional
-   store; both default to `de`. Use HTTPS for both services except local
-   development. Credentials are runtime configuration and are never written
-   to the history database.
+   store; both default to `de`. The service does not read these two itself:
+   the `kptncook` package picks them up from the environment. It also reads
+   `KPTNCOOK_API_KEY` from the environment for cover downloads. Use HTTPS for
+   both services except local development. Credentials are runtime
+   configuration and are never written to the history database.
 6. Compose pins history to `/data/history.sqlite3` in the persistent
    `sync-state` volume. `STATE_PATH` in `.env` is not used by this Compose
    deployment; change the Compose mount and path together if you intentionally
@@ -57,6 +58,9 @@ an upgrade.
    named volume must support SQLite locking/durability and be writable by
    container UID/GID 10001. Docker initializes a new named volume from the
    image's `/data` permissions; check ownership if using an external volume.
+   The `kptncook` package's own configuration directory (`KPTNCOOK_HOME`) is
+   `/opt/kptncook-home`, an empty, read-only directory in the image, so a
+   `.env` file in the state volume is never read.
 7. Building requires Docker Engine with Compose/Buildx, `curl`, and Python 3
    with `pip` on the host, plus access to PyPI and the Docker registry. From
    this directory, build before starting:
@@ -68,7 +72,9 @@ an upgrade.
    `build.sh` reads the current stable release from PyPI, passes that exact
    version as a build argument, and builds without cache. The version is
    verified in the image, logged at startup, and recorded in the
-   `org.opencontainers.image.version` label. An already-built image never
+   `org.opencontainers.image.version` label. The script also pulls
+   `python:3.12-slim`, pins the build to that image's digest, and records it in
+   the `org.opencontainers.image.base.name` label. An already-built image never
    updates itself. Retain the prior image for rollback. Run `sh build.sh`
    before `docker compose up -d` on a fresh install or upgrade; Compose's
    implicit build does not resolve the required KptnCook version argument.
@@ -86,8 +92,7 @@ from kptncook.api import KptnCookClient
 
 client = KptnCookClient()
 try:
-    method = getattr(client, "list_favorites", None) or getattr(client, "get_favorites")
-    favorites = method()
+    favorites = client.list_favorites()
     print(f"Favorites returned by this image: {len(favorites)}")
 except Exception as exc:
     print(f"Could not retrieve favorites ({type(exc).__name__}); check credentials and connectivity.")
@@ -118,8 +123,21 @@ After each completed run it waits `SYNC_INTERVAL_SECONDS` (default `86400`,
 24 hours) before starting the next one, so runs never overlap. Running
 `docker compose up` without `-d` keeps the same scheduler in the foreground.
 The container uses `restart: unless-stopped`, so Docker restarts it after an
-unexpected exit. If a sync run fails, the error is logged and the next attempt
-still waits the full configured interval; there is no immediate retry/backoff.
+unexpected exit. If a sync run fails for a reason that can clear up on its own
+(a network error, an HTTP error, an admin command holding the state lock), the
+error is logged and the next attempt waits the full configured interval; there
+is no immediate retry/backoff. Errors that waiting cannot fix stop the
+container instead: invalid configuration, `KPTNCOOK_FAVORITES_COMPLETE=false`,
+a history database bound to a different account or Tandoor space, an
+unsupported history schema, a failure to write history, and an incompatible
+`kptncook` release. Docker then restarts it with increasing delays, and the
+error is repeated in `docker compose logs sync` until you fix it.
+
+If a favorite cannot be resolved to a full recipe, the run logs its position
+in the favorites list, skips it and imports the others; it is tried again on
+the next run. Two cases still stop the whole run before any write: favorites
+whose identities conflict (one entry matching two recipes), and a response in
+which none of the favorites could be resolved.
 
 There is no `--once` option or manual “sync now” command. The available CLI
 commands are for reconciling uncertain writes only:
@@ -133,7 +151,10 @@ docker compose run --rm sync clear-for-retry SOURCE_OID --confirm-no-remote-reci
 
 `--rm` is a Docker Compose option that removes the temporary admin container
 when the command exits; it does not affect the service container. Admin
-commands do not start a sync. `HTTP_TIMEOUT_SECONDS` bounds network requests
+commands do not start a sync. `list-uncertain` prints one tab-separated line
+per record: source OID, status, last update time, recipe title, and source
+URL (`-` where unknown, for example for records written before this field
+existed). `HTTP_TIMEOUT_SECONDS` bounds network requests
 (1–120 seconds) for source and Tandoor API requests. Cover downloads use the
 upstream downloader's separate 60-second total limit and may take longer than
 this setting. The Compose container runs non-root and drops Linux capabilities.
@@ -172,7 +193,10 @@ Before each create, the service persists an `in_flight` marker. On a validated
 create response, it persists an `imported` tombstone before attempting the
 optional image upload. An interrupted or ambiguous create remains `uncertain`
 and is never retried automatically: exactly-once creation cannot be guaranteed
-across HTTP and SQLite. A failed image upload is logged and is not retried.
+across HTTP and SQLite. A failed image upload is logged and is not retried. Each created recipe's
+Tandoor ID is logged before it is saved to history. If saving fails, the log
+line names the exact `mark-imported` command to run once storage is fixed, and
+the container stops.
 
 Inspect Tandoor manually before resolving an uncertain write. Mark it imported
 only with a verified destination ID. Clear it only after confirming no recipe
@@ -200,10 +224,13 @@ disposable instance before using a new Tandoor release. Automated tests use
 mocked HTTP/state and never modify a real recipe library. The service cannot
 prove completeness from a truncated response that carries no pagination
 metadata; that is why the explicit completeness confirmation gates all reads
-and writes by default. Malformed or unresolved favorites stop the run before
-writes.
+and writes by default. Unresolved favorites are skipped and reported;
+conflicting identities, or a response where nothing resolves, stop the run
+before writes.
 
 Run unit tests from this directory with `uv sync --extra test && uv run pytest`.
+The project supports Python 3.12 only, matching the image; `.python-version`
+makes uv use it.
 An opt-in API contract test creates a temporary recipe, uploads a JPEG, checks
 nested ingredients and cookbook assignment, then deletes the recipe. Run it
 only against a disposable Tandoor instance with a token scoped for create,
