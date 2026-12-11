@@ -8,7 +8,7 @@ from .config import Settings
 from .locking import locked_state
 from .source import FavoriteRecipe, KptnCookSource, SourceError
 from .state import StateError, StateStore
-from .tandoor import TandoorClient, TandoorError
+from .tandoor import TandoorClient, TandoorError, apply_keyword_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,9 @@ def sync_once(
                     exporter = TandoorExporter()
                 except ImportError as exc:
                     raise SourceError("Installed kptncook release lacks its Tandoor converter") from exc
+            # Loaded once per run: a failed lookup fails the run (retried next
+            # interval) rather than importing recipes with unmapped tags.
+            aliases = destination.load_keyword_aliases()
             for favorite in favorites:
                 status = store.get_status(favorite.oid)
                 if status in {"uncertain", "in_flight"}:
@@ -73,6 +76,7 @@ def sync_once(
                     continue
                 try:
                     payload = destination.build_payload(exporter, favorite.recipe, settings.tandoor_space_id)
+                    apply_keyword_aliases(payload, aliases)
                     destination.ensure_no_secrets(
                         payload,
                         (settings.kptncook_api_key, settings.kptncook_access_token),

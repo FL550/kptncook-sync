@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import contextlib
 import io
 import itertools
@@ -23,7 +24,7 @@ from kptncook_tandoor_sync.source import (
 )
 from kptncook_tandoor_sync.state import StateError, StateStore
 from kptncook_tandoor_sync.sync import sync_once
-from kptncook_tandoor_sync.tandoor import TandoorClient, TandoorError
+from kptncook_tandoor_sync.tandoor import TandoorClient, TandoorError, apply_keyword_aliases
 
 
 def settings(path: Path) -> Settings:
@@ -100,9 +101,13 @@ class FakeDestination:
     build_payload = staticmethod(TandoorClient.build_payload)
     ensure_no_secrets = staticmethod(TandoorClient.ensure_no_secrets)
 
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, aliases=None):
         self.fail = fail
         self.created = []
+        self.aliases = aliases or {}
+
+    def load_keyword_aliases(self):
+        return self.aliases
 
     def create_recipe(self, payload):
         self.created.append(payload)
@@ -382,6 +387,124 @@ class TandoorPayloadTests(unittest.TestCase):
             client.create_recipe({"name": "Soup"})
 
 
+def _page(results, next_url=None):
+    return SimpleNamespace(
+        status_code=200, json=lambda: {"results": results, "next": next_url}
+    )
+
+
+class KeywordAliasTests(unittest.TestCase):
+    ALIASES = {
+        "diet_vegan": {"id": 10, "name": "Vegan"},
+        "food_type_vegan": {"id": 10, "name": "Vegan"},
+        "soup": {"id": 11, "name": "Suppe"},
+    }
+
+    def test_mapped_tags_become_existing_keywords_and_unmapped_stay(self):
+        payload = {
+            "keywords": [
+                {"name": "diet_vegan"},
+                {"name": "SOUP"},
+                {"name": "food_type_vegan"},
+                {"name": "budget_under_5_de"},
+                {"name": "Vegan"},
+            ]
+        }
+        apply_keyword_aliases(payload, self.ALIASES)
+        self.assertEqual(
+            payload["keywords"],
+            [
+                {"id": 10, "name": "Vegan"},
+                {"id": 11, "name": "Suppe"},
+                {"name": "budget_under_5_de"},
+            ],
+        )
+
+    def test_payload_without_keywords_is_left_alone(self):
+        payload = {"name": "Soup"}
+        apply_keyword_aliases(payload, self.ALIASES)
+        self.assertEqual(payload, {"name": "Soup"})
+
+    def _client(self, pages, tandoor_url="https://tandoor.example/sub"):
+        client = object.__new__(TandoorClient)
+        base = settings(Path("unused"))
+        client.settings = dataclasses.replace(base, tandoor_url=tandoor_url)
+        requested = []
+
+        def get(path):
+            requested.append(path)
+            return pages[path]
+
+        client.client = SimpleNamespace(get=get)
+        return client, requested
+
+    def test_aliases_follow_pagination_and_resolve_targets_case_insensitively(self):
+        pages = {
+            "api/automation/?type=KEYWORD_ALIAS&page_size=200": _page(
+                [
+                    {"param_1": "Diet_Vegan", "param_2": "vegan", "disabled": False},
+                    {"param_1": "off", "param_2": "Vegan", "disabled": True},
+                ],
+                "https://tandoor.example/sub/api/automation/?page=2&type=KEYWORD_ALIAS",
+            ),
+            "api/automation/?page=2&type=KEYWORD_ALIAS": _page(
+                [{"param_1": "soup", "param_2": "Suppe", "disabled": False}]
+            ),
+            "api/keyword/?page_size=200": _page(
+                [{"id": 10, "name": "Vegan"}],
+                "http://tandoor.example/sub/api/keyword/?page=2",
+            ),
+            "api/keyword/?page=2": _page([{"id": 11, "name": "Suppe"}]),
+        }
+        client, requested = self._client(pages)
+        aliases = client.load_keyword_aliases()
+        self.assertEqual(
+            aliases,
+            {
+                "diet_vegan": {"id": 10, "name": "Vegan"},
+                "soup": {"id": 11, "name": "Suppe"},
+            },
+        )
+        self.assertEqual(len(requested), 4)
+
+    def test_alias_with_missing_or_ambiguous_target_is_skipped(self):
+        pages = {
+            "api/automation/?type=KEYWORD_ALIAS&page_size=200": _page(
+                [
+                    {"param_1": "torte", "param_2": "Kuchen", "disabled": False},
+                    {"param_1": "mixed", "param_2": "Mix", "disabled": False},
+                ]
+            ),
+            "api/keyword/?page_size=200": _page(
+                [{"id": 1, "name": "Mix"}, {"id": 2, "name": "mix"}]
+            ),
+        }
+        client, _ = self._client(pages)
+        with self.assertLogs("kptncook_tandoor_sync.tandoor", "WARNING") as logs:
+            self.assertEqual(client.load_keyword_aliases(), {})
+        self.assertEqual(len(logs.output), 2)
+
+    def test_pagination_to_another_host_is_refused(self):
+        pages = {
+            "api/automation/?type=KEYWORD_ALIAS&page_size=200": _page(
+                [], "https://evil.example/sub/api/automation/?page=2"
+            ),
+        }
+        client, _ = self._client(pages)
+        with self.assertRaisesRegex(TandoorError, "pagination"):
+            client.load_keyword_aliases()
+
+    def test_failed_alias_lookup_raises(self):
+        pages = {
+            "api/automation/?type=KEYWORD_ALIAS&page_size=200": SimpleNamespace(
+                status_code=500, json=lambda: {}
+            ),
+        }
+        client, _ = self._client(pages)
+        with self.assertRaisesRegex(TandoorError, "HTTP 500"):
+            client.load_keyword_aliases()
+
+
 class StateTests(unittest.TestCase):
     def test_imported_history_is_permanent_and_bound_to_destination(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -478,6 +601,23 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(first.imported, 1)
             self.assertEqual(second.already_handled, 1)
             self.assertEqual(len(destination.created), 1)
+
+    def test_import_renames_keywords_using_tandoor_aliases(self):
+        class TaggedExporter(FakeExporter):
+            def get_recipe_payload(self, _recipe):
+                value = super().get_recipe_payload(_recipe)
+                value["keywords"] = [{"name": "soup"}, {"name": "kid_friendly"}]
+                return value
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = settings(Path(directory) / "history.sqlite3")
+            source = FakeSource([SimpleNamespace(oid="oid-1", recipe=SimpleNamespace())])
+            destination = FakeDestination(aliases={"soup": {"id": 11, "name": "Suppe"}})
+            sync_once(config, source, destination, TaggedExporter())
+            self.assertEqual(
+                destination.created[0]["keywords"],
+                [{"id": 11, "name": "Suppe"}, {"name": "kid_friendly"}],
+            )
 
     def test_uncertain_create_is_not_retried_on_later_run(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -133,8 +133,102 @@ class TandoorClient:
                 )
             raise TandoorError(f"Cover upload returned HTTP {response.status_code}")
 
+    def load_keyword_aliases(self) -> dict[str, dict[str, Any]]:
+        """Map KptnCook tags to existing keywords via Tandoor's KEYWORD_ALIAS automations.
+
+        Tandoor applies these automations only in its own importer, not to recipes
+        created through the API, so the sync applies them itself. Keys are casefolded
+        alias names; values reference the target keyword by ID and exact name.
+        """
+        automations = self._get_all("api/automation/?type=KEYWORD_ALIAS&page_size=200")
+        keywords = self._get_all("api/keyword/?page_size=200")
+        by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for keyword in keywords:
+            name = keyword.get("name")
+            if isinstance(name, str) and isinstance(keyword.get("id"), int):
+                by_name[name.strip().casefold()].append(keyword)
+        aliases: dict[str, dict[str, Any]] = {}
+        for automation in automations:
+            if automation.get("disabled"):
+                continue
+            source, target = automation.get("param_1"), automation.get("param_2")
+            if not isinstance(source, str) or not isinstance(target, str):
+                continue
+            if not source.strip() or not target.strip():
+                continue
+            matches = by_name.get(target.strip().casefold(), [])
+            if len(matches) != 1:
+                logger.warning(
+                    "Keyword alias %r ignored: target keyword %r %s",
+                    source,
+                    target,
+                    "does not exist" if not matches else "is ambiguous",
+                )
+                continue
+            aliases[source.strip().casefold()] = {
+                "id": matches[0]["id"],
+                "name": matches[0]["name"],
+            }
+        return aliases
+
+    def _get_all(self, path: str) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        next_path: str | None = path
+        while next_path is not None:
+            try:
+                response = self.client.get(next_path)
+            except Exception:
+                raise TandoorError(f"Tandoor request {path} failed") from None
+            if response.status_code != 200:
+                raise TandoorError(f"Tandoor request {path} returned HTTP {response.status_code}")
+            try:
+                page = response.json()
+                page_results = page["results"]
+                next_url = page.get("next")
+            except (ValueError, TypeError, KeyError):
+                raise TandoorError(f"Tandoor request {path} returned no result page") from None
+            results.extend(item for item in page_results if isinstance(item, dict))
+            next_path = self._relative_next(next_url) if next_url else None
+        return results
+
+    def _relative_next(self, next_url: str) -> str:
+        # Tandoor's "next" link is absolute and may carry http:// behind a proxy.
+        # Only its path and query are used, and only on the configured host, so
+        # the token is never sent elsewhere.
+        base = urlsplit(self.settings.tandoor_url)
+        parsed = urlsplit(next_url)
+        prefix = base.path.rstrip("/") + "/"
+        if parsed.netloc not in ("", base.netloc) or not parsed.path.startswith(prefix):
+            raise TandoorError("Tandoor pagination link points outside the configured URL")
+        relative = parsed.path[len(prefix):]
+        return f"{relative}?{parsed.query}" if parsed.query else relative
+
     def close(self) -> None:
         self.client.close()
+
+
+def apply_keyword_aliases(payload: dict[str, Any], aliases: dict[str, dict[str, Any]]) -> None:
+    """Rewrite mapped keywords to existing Tandoor keywords; keep unmapped ones as-is."""
+    keywords = payload.get("keywords")
+    if not isinstance(keywords, list):
+        return
+    result: list[Any] = []
+    seen: set[str] = set()
+    for keyword in keywords:
+        name = keyword.get("name") if isinstance(keyword, dict) else None
+        if not isinstance(name, str):
+            result.append(keyword)
+            continue
+        target = aliases.get(name.strip().casefold())
+        if target is not None:
+            keyword = dict(target)
+            name = target["name"]
+        key = name.strip().casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(keyword)
+    payload["keywords"] = result
 
 
 _MAX_REASON_CHARS = 1000
