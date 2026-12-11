@@ -118,7 +118,8 @@ class TandoorClient:
         if not _SAFE_SEGMENT.fullmatch(str(recipe_id)):
             raise ValueError("Invalid destination recipe ID")
         try:
-            response = self.client.post(
+            # Tandoor's image action accepts only PUT (POST answers HTTP 405).
+            response = self.client.put(
                 f"api/recipe/{recipe_id}/image/",
                 files={"image": ("cover.jpg", image, "image/jpeg")},
             )

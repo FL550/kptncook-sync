@@ -362,6 +362,18 @@ class TandoorPayloadTests(unittest.TestCase):
         self.assertIn("line one line two", message)
         self.assertLess(len(message), 1200)
 
+    def test_cover_upload_uses_put_as_tandoor_requires(self):
+        # Tandoor's image endpoint allows only PUT; POST returns HTTP 405.
+        response = SimpleNamespace(status_code=200)
+        client = object.__new__(TandoorClient)
+        put = Mock(return_value=response)
+        client.client = SimpleNamespace(put=put)
+        client.upload_cover(42, b"jpeg-bytes")
+        put.assert_called_once_with(
+            "api/recipe/42/image/",
+            files={"image": ("cover.jpg", b"jpeg-bytes", "image/jpeg")},
+        )
+
     def test_tandoor_authentication_failure_is_distinguished(self):
         response = SimpleNamespace(status_code=401)
         client = object.__new__(TandoorClient)
