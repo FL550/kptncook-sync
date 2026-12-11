@@ -221,6 +221,29 @@ class TandoorPayloadTests(unittest.TestCase):
         self.assertEqual(payload["cookbook"], 7)
         self.assertEqual(payload["steps"][0]["ingredients"][0]["food"]["name"], "carrot")
 
+    def test_ingredients_without_quantity_keep_required_fields(self):
+        # Tandoor rejects step ingredients lacking "amount"/"unit" keys (HTTP 400),
+        # e.g. "Salz" or "Pfeffer" that KptnCook lists without a quantity.
+        class ToTasteExporter(FakeExporter):
+            def get_recipe_payload(self, _recipe):
+                value = super().get_recipe_payload(_recipe)
+                value["steps"][0]["ingredients"] = [
+                    {"food": {"name": "Salz"}, "amount": None, "unit": None},
+                    {"food": {"name": "carrot"}, "amount": 2.0, "unit": {"name": "g"}},
+                ]
+                value["ingredients"] = []
+                return value
+
+        payload = TandoorClient.build_payload(ToTasteExporter(), SimpleNamespace(), 7)
+        salt, carrot = payload["steps"][0]["ingredients"]
+        self.assertEqual(salt["amount"], 0)
+        self.assertIn("unit", salt)
+        self.assertIsNone(salt["unit"])
+        self.assertTrue(salt["no_amount"])
+        self.assertEqual(carrot["amount"], 2.0)
+        self.assertEqual(carrot["unit"], {"name": "g"})
+        self.assertNotIn("no_amount", carrot)
+
     def test_group_labels_are_kept_as_step_ingredient_notes(self):
         class GroupExporter(FakeExporter):
             def get_recipe_payload(self, _recipe):
@@ -316,6 +339,28 @@ class TandoorPayloadTests(unittest.TestCase):
         client.client = SimpleNamespace(post=lambda _path, json: response)
         with self.assertRaisesRegex(TandoorError, "no validated ID"):
             client.create_recipe({"name": "Soup"})
+
+    def test_create_recipe_rejection_reports_tandoor_reason(self):
+        body = '{"steps": [{"ingredients": [{"food": {"name": ["Ensure this field has no more than 128 characters."]}}]}]}'
+        response = SimpleNamespace(status_code=400, text=body)
+        client = object.__new__(TandoorClient)
+        client.client = SimpleNamespace(post=lambda _path, json: response)
+        with self.assertRaises(TandoorError) as caught:
+            client.create_recipe({"name": "Soup"})
+        message = str(caught.exception)
+        self.assertIn("HTTP 400", message)
+        self.assertIn("no more than 128 characters", message)
+
+    def test_create_recipe_rejection_reason_is_bounded_to_one_line(self):
+        response = SimpleNamespace(status_code=400, text="line one\nline two " + "x" * 5000)
+        client = object.__new__(TandoorClient)
+        client.client = SimpleNamespace(post=lambda _path, json: response)
+        with self.assertRaises(TandoorError) as caught:
+            client.create_recipe({"name": "Soup"})
+        message = str(caught.exception)
+        self.assertNotIn("\n", message)
+        self.assertIn("line one line two", message)
+        self.assertLess(len(message), 1200)
 
     def test_tandoor_authentication_failure_is_distinguished(self):
         response = SimpleNamespace(status_code=401)

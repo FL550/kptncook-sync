@@ -67,6 +67,12 @@ class TandoorClient:
                     or not ingredient["food"]["name"].strip()
                 ):
                     raise TandoorError("Converted recipe contains an invalid ingredient")
+                # Tandoor requires both keys even when empty; _drop_none removed
+                # them for ingredients without a quantity, such as salt "to taste".
+                if "amount" not in ingredient:
+                    ingredient["amount"] = 0
+                    ingredient["no_amount"] = True
+                ingredient.setdefault("unit", None)
         return payload
 
     @staticmethod
@@ -94,6 +100,7 @@ class TandoorClient:
                 )
             raise TandoorError(
                 f"Recipe create returned HTTP {response.status_code}; remote outcome is uncertain"
+                f"{_reason(response)}"
             )
         try:
             result = response.json()
@@ -127,6 +134,22 @@ class TandoorClient:
 
     def close(self) -> None:
         self.client.close()
+
+
+_MAX_REASON_CHARS = 1000
+
+
+def _reason(response: Any) -> str:
+    """Tandoor's error body as one bounded log line, e.g. DRF validation errors."""
+    try:
+        text = " ".join(str(response.text).split())
+    except Exception:
+        return ""
+    if not text:
+        return ""
+    if len(text) > _MAX_REASON_CHARS:
+        text = text[:_MAX_REASON_CHARS] + "…"
+    return f"; Tandoor said: {text}"
 
 
 def _drop_none(value: Any) -> Any:
